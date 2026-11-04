@@ -14,7 +14,13 @@ export interface TestResponse {
 }
 
 export interface TestServer {
-  request(method: string, path: string, options?: { token?: string; body?: unknown }): Promise<TestResponse>;
+  // rawBody: sent exactly as given (e.g. deliberately malformed JSON);
+  // body: JSON.stringify'd as before. Never both.
+  request(
+    method: string,
+    path: string,
+    options?: { token?: string; body?: unknown; rawBody?: string }
+  ): Promise<TestResponse>;
   close(): Promise<void>;
 }
 
@@ -24,14 +30,14 @@ export async function startTestServer(): Promise<TestServer> {
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   return {
-    async request(method, path, { token, body } = {}) {
+    async request(method, path, { token, body, rawBody } = {}) {
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
-      if (body !== undefined) headers["Content-Type"] = "application/json";
+      if (body !== undefined || rawBody !== undefined) headers["Content-Type"] = "application/json";
       const res = await fetch(base + path, {
         method,
         headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
+        body: rawBody !== undefined ? rawBody : body === undefined ? undefined : JSON.stringify(body),
       });
       const raw = await res.text();
       return { status: res.status, raw, json: raw ? JSON.parse(raw) : null };
@@ -42,8 +48,9 @@ export async function startTestServer(): Promise<TestServer> {
 
 // A signed login token for a test user -- the same token the real login
 // route would issue, without needing a password.
-export function tokenFor(user: { id: string; email: string }): string {
-  return signAccessToken({ userId: user.id, email: user.email });
+// sessionVersion defaults to 0 -- the value every newly created user starts with.
+export function tokenFor(user: { id: string; email: string; sessionVersion?: number }): string {
+  return signAccessToken({ userId: user.id, email: user.email, sessionVersion: user.sessionVersion ?? 0 });
 }
 
 export const aiPaths = {

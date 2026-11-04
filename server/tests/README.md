@@ -17,6 +17,8 @@ npm --prefix server run typecheck   # TypeScript check of app + tests
   from the development database (`tests/setup/test-database.ts`).
 - **No cost, no email.** AI and email are forced to `mock`; OpenAI, Resend and
   PageSpeed keys are removed for the run (`tests/setup/preload.ts`).
+  Password-reset tests read what the app *would* have emailed through
+  `captureMockEmails()` (`helpers/captured-emails.ts`); nothing is ever sent.
 - **No internet.** Any request to a non-local host fails and is counted; every test
   file asserts the count is 0.
 - **No schedulers.** Tests import `src/app.ts`, never `src/server.ts`.
@@ -36,9 +38,9 @@ The test database can be deleted at any time; the next run recreates it.
 
 | Folder | What it covers |
 |---|---|
-| `unit/` | AI output validators, SEO AI input (no scraped text), fingerprints, mock provider, OpenAI schemas, cost-control settings, uptime status/incident/alert rules, email content and provider selection, request validation, SEO parser/issue/change/alert rules, performance ratings/alert rules, blocked addresses |
-| `api/` | Real HTTP requests: auth, Performance / SEO / Uptime AI routes, cost controls, automatic AI, ownership matrix, uptime monitoring cycle, email delivery, notifications, settings, websites, SSRF protection, SEO scans, performance checks |
-| `helpers/` | Fake-data factories, test server, local fake website (`fake-website.ts`), fake Google PageSpeed (`fake-pagespeed.ts`), mock-call counter, `withEnv`, `setTestDnsRecord` |
+| `unit/` | AI output validators, SEO AI input (no scraped text), fingerprints, mock provider, OpenAI schemas, cost-control settings, uptime status/incident/alert rules, email content and provider selection, request validation, SEO parser/issue/change/alert rules, performance ratings/alert rules, blocked addresses, password reset (access tokens with `sessionVersion`, reset tokens and links, reset email, request validation, error handler never logging request bodies) |
+| `api/` | Real HTTP requests: auth, Performance / SEO / Uptime AI routes, cost controls, automatic AI, ownership matrix, uptime monitoring cycle, email delivery, notifications, settings, websites, SSRF protection, SEO scans, performance checks, password reset (same answer for every email, cooldown and hourly limit, one-time links, simultaneous requests, logout everywhere after a reset, malformed bodies never logged) |
+| `helpers/` | Fake-data factories, test server (`rawBody` sends deliberately broken JSON), local fake website (`fake-website.ts`), fake Google PageSpeed (`fake-pagespeed.ts`), mock-call counter, `withEnv`, `setTestDnsRecord`, captured mock emails (`captureMockEmails`, `resetTokenFrom`) |
 | `setup/` | Safety lock, environment preload, test database rebuild |
 
 Uptime tests check a fake website on `127.0.0.1` instead of a real one. The uptime

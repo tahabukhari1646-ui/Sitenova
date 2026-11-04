@@ -567,6 +567,11 @@ model User {
   // everyone into LIGHT or DARK.
   themePreference ThemePreference @default(SYSTEM)
 
+  // Stage A: copied into every login token. A password reset adds 1, so
+  // every token issued before the reset stops working on every device.
+  sessionVersion Int @default(0)
+  authTokens     AuthToken[]
+
   @@map("users")
 }
 
@@ -577,6 +582,29 @@ enum ThemePreference {
   SYSTEM
   LIGHT
   DARK
+}
+
+// Stage A: what a one-time link is for. Stage B adds EMAIL_VERIFICATION.
+enum AuthTokenType {
+  PASSWORD_RESET
+}
+
+// Stage A: one-time links. Only a SHA-256 hash of the random token is stored,
+// never the token itself.
+model AuthToken {
+  id        String        @id @default(cuid())
+  userId    String
+  user      User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type      AuthTokenType
+  tokenHash String        @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  revokedAt DateTime?
+  createdAt DateTime      @default(now())
+
+  // Serves the cooldown / hourly-limit lookup: one user's links of one type, newest first.
+  @@index([userId, type, createdAt])
+  @@map("auth_tokens")
 }
 
 // Stage 17.2: explicit four-state lifecycle, deliberately including SENDING
