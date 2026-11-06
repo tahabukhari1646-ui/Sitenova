@@ -1,8 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { useState, type SubmitEvent } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useState, type SubmitEvent } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -12,6 +12,19 @@ import { useAuth } from "@/features/auth/AuthContext";
 import { ApiError } from "@/lib/api-client";
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// Shown after /reset-password redirects here with ?reset=success. Kept in its
+// own small component inside <Suspense>: useSearchParams on a prerendered page
+// must sit under a Suspense boundary, or the production build fails.
+function ResetSuccessNotice() {
+  const searchParams = useSearchParams();
+  if (searchParams.get("reset") !== "success") return null;
+  return (
+    <p role="status" className="rounded-md bg-muted px-3 py-2 text-sm">
+      Password updated. Please sign in with your new password.
+    </p>
+  );
+}
 
 export default function LoginPage() {
   const router = useRouter();
@@ -60,6 +73,10 @@ export default function LoginPage() {
         </p>
       </div>
 
+      <Suspense fallback={null}>
+        <ResetSuccessNotice />
+      </Suspense>
+
       <form onSubmit={handleSubmit} noValidate className="flex flex-col gap-4">
         <div className="flex flex-col gap-1.5">
           <Label htmlFor="email">Email</Label>
@@ -73,7 +90,15 @@ export default function LoginPage() {
           />
         </div>
         <div className="flex flex-col gap-1.5">
-          <Label htmlFor="password">Password</Label>
+          <div className="flex items-center justify-between">
+            <Label htmlFor="password">Password</Label>
+            <Link
+              href="/forgot-password"
+              className="text-xs font-medium text-primary underline-offset-4 hover:underline"
+            >
+              Forgot password?
+            </Link>
+          </div>
           <Input
             id="password"
             name="password"
