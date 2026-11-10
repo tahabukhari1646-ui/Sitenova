@@ -6,6 +6,9 @@ export interface CheckResult {
   success: boolean;
   statusCode: number | null;
   responseTimeMs: number;
+  // Stage U1: when the request was actually made. The worker now saves after
+  // checking every website, so the database default (save time) would drift.
+  checkedAt: Date;
 }
 
 export type HistoryRange = "24h" | "7d" | "30d";

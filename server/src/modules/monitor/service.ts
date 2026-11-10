@@ -1,8 +1,9 @@
 import { monitorRepository } from "./repository";
 import { websiteRepository } from "../website/repository";
 import { AlertFilters, CheckResult, HistoryRange, IncidentStatus } from "./types";
-import { NotFoundError } from "../../errors/AppError";
-import { deriveMonitoringStatus, isUpStatusCode } from "./status";
+import { NotFoundError, ServiceUnavailableError } from "../../errors/AppError";
+import { deriveMonitoringStatus, isNoAnswerFailure, isUpStatusCode } from "./status";
+import { hasInternetConnectivity } from "./connectivity";
 import { safeFetch, SafeFetchError, type SafeFetchErrorCode } from "../../utils/safeFetch";
 
 // Stage 18.5: exported (value unchanged) so the uptime AI input reports the
@@ -55,6 +56,7 @@ export const monitorService = {
         success: isUpStatusCode(response.statusCode),
         statusCode: response.statusCode,
         responseTimeMs: Date.now() - startedAt,
+        checkedAt: new Date(startedAt),
       };
     } catch (error) {
       if (error instanceof SafeFetchError && REFUSED_DESTINATION_CODES.has(error.code)) {
@@ -67,6 +69,7 @@ export const monitorService = {
         success: false,
         statusCode: null,
         responseTimeMs: Date.now() - startedAt,
+        checkedAt: new Date(startedAt),
       };
     }
   },
@@ -108,6 +111,17 @@ export const monitorService = {
   runManualCheck: async (websiteId: string, userId: string) => {
     const website = await verifyOwnership(websiteId, userId);
     const result = await monitorService.checkWebsite(website.id, website.url);
+
+    // Stage U1: a no-answer failure while SiteNova itself is offline says
+    // nothing about the website -- report that honestly and record nothing,
+    // exactly as the scheduled cycle discards it. A real answer (including
+    // a 5xx) is always saved, so the internet check only runs on doubt.
+    if (isNoAnswerFailure(result) && !(await hasInternetConnectivity())) {
+      throw new ServiceUnavailableError(
+        "SiteNova couldn't reach the internet, so it couldn't check this website. Nothing was recorded."
+      );
+    }
+
     return monitorService.saveCheckResult(result);
   },
   getIncidents: async (websiteId: string, userId: string, status?: IncidentStatus) => {

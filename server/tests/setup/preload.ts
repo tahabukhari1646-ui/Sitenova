@@ -37,6 +37,15 @@ for (const key of ["AI_MANUAL_COOLDOWN_SECONDS", "AI_MANUAL_DAILY_LIMIT", "AI_AU
 // refused turn this off with withEnv().
 process.env.SAFE_FETCH_ALLOW_LOOPBACK_FOR_TESTS = "true";
 
+// Stage U1: tests have no internet, so the uptime "is SiteNova online?" check
+// would always say offline and discard every no-answer failure. Switched off
+// here (it then always reports "online"); honoured only when NODE_ENV=test.
+// Tests that exercise the real check turn this off with withEnv() and point
+// MONITOR_CONNECTIVITY_URLS at a local fake server. Any override from the
+// developer's shell is removed so the defaults are what tests start from.
+process.env.MONITOR_CONNECTIVITY_CHECK = "off";
+delete process.env.MONITOR_CONNECTIVITY_URLS;
+
 // DNS block: no real DNS queries during tests. Names registered with
 // setTestDnsRecord() (tests/helpers/safety.ts) resolve to the given
 // addresses; "localhost" and literal IPs behave normally; every other name

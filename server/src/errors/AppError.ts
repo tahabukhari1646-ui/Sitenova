@@ -35,3 +35,10 @@ export class UnauthorizedError extends AppError {
     this.name = "UnauthorizedError";
   }
 }
+
+export class ServiceUnavailableError extends AppError {
+  constructor(message: string) {
+    super(message, 503);
+    this.name = "ServiceUnavailableError";
+  }
+}

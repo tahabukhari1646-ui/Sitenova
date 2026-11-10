@@ -8,7 +8,7 @@ import { runMonitoringCycle } from "../../src/modules/monitor/worker";
 import { createUser, createWebsite, disconnectDatabase, HOUR } from "../helpers/factories";
 import { startFakeWebsite, UNREACHABLE_URL, type FakeWebsite } from "../helpers/fake-website";
 import { startTestServer, tokenFor, type TestServer } from "../helpers/http";
-import { assertNoExternalRequests } from "../helpers/safety";
+import { assertNoExternalRequests, withEnv } from "../helpers/safety";
 
 describe("uptime monitoring", () => {
   let api: TestServer;
@@ -205,6 +205,154 @@ describe("uptime monitoring", () => {
     assert.equal(await prisma.monitoringCheck.count({ where: { websiteId: healthy.id } }), 1);
     assert.equal(await prisma.monitoringCheck.count({ where: { websiteId: broken.id } }), 0);
     assert.ok(errors.some((line) => line.includes(broken.id) && line.includes("simulated database failure")));
+  });
+
+  // Stage U1: the preload switches the internet check off ("always online").
+  // These switch it back on, pointed at the local fake website (online) or
+  // at a closed port (offline) -- never the real internet.
+  const online = <T>(fn: () => Promise<T>) =>
+    withEnv({ MONITOR_CONNECTIVITY_CHECK: undefined, MONITOR_CONNECTIVITY_URLS: site.url }, fn);
+  const offline = <T>(fn: () => Promise<T>) =>
+    withEnv({ MONITOR_CONNECTIVITY_CHECK: undefined, MONITOR_CONNECTIVITY_URLS: UNREACHABLE_URL }, fn);
+
+  // One real cycle over exactly these websites (never other tests' data),
+  // returning what it logged.
+  async function cycleFor(websites: { id: string; url: string }[]): Promise<string[]> {
+    const originalActive = monitorService.getActiveWebsites;
+    const logs: string[] = [];
+    const consoleWarn = console.warn;
+    const consoleLog = console.log;
+    try {
+      (monitorService as any).getActiveWebsites = async () => websites;
+      console.warn = (...args: unknown[]) => logs.push(args.map(String).join(" "));
+      console.log = (...args: unknown[]) => logs.push(args.map(String).join(" "));
+      await runMonitoringCycle();
+    } finally {
+      console.warn = consoleWarn;
+      console.log = consoleLog;
+      (monitorService as any).getActiveWebsites = originalActive;
+    }
+    return logs;
+  }
+  const checkCount = (websiteId: string) => prisma.monitoringCheck.count({ where: { websiteId } });
+  const DISCARDED_LOG = "check(s) discarded -- this server has no internet connection.";
+  const OFFLINE_MESSAGE =
+    "SiteNova couldn't reach the internet, so it couldn't check this website. Nothing was recorded.";
+
+  it("offline: no-answer failures are discarded across 3 cycles -- no incident, alert, notification or email", async () => {
+    const down = await createWebsite(userId, { url: UNREACHABLE_URL });
+    const logs: string[] = [];
+    await offline(async () => {
+      for (let i = 0; i < 3; i++) logs.push(...(await cycleFor([down])));
+    });
+    const state = await snapshot(down.id);
+    assert.equal(await checkCount(down.id), 0, "nothing saved");
+    assert.equal(state.website.consecutiveFailures, 0, "counter untouched");
+    assert.equal(state.incidents.length, 0);
+    assert.equal(state.alerts.length, 0);
+    assert.equal(state.notifications, 0);
+    assert.equal(state.emails, 0);
+    assert.equal(logs.filter((line) => line.includes(`1 ${DISCARDED_LOG}`)).length, 3, "one log line per cycle");
+  });
+
+  it("offline: real answers (a 500 and a healthy 200) are still saved and counted", async () => {
+    const erroring = await createWebsite(userId, { url: `${site.url}server-error` });
+    const healthy = await createWebsite(userId, { url: site.url });
+    const down = await createWebsite(userId, { url: UNREACHABLE_URL });
+    site.setPage("/server-error", { status: 500 });
+    try {
+      await offline(() => cycleFor([erroring, healthy, down]));
+    } finally {
+      site.setPage("/server-error", null);
+    }
+    const saved = async (websiteId: string) =>
+      (await prisma.monitoringCheck.findMany({ where: { websiteId } })).map((c) => [c.success, c.statusCode]);
+    assert.deepEqual(await saved(erroring.id), [[false, 500]], "a 5xx is a real outage, even while offline");
+    assert.equal((await snapshot(erroring.id)).website.consecutiveFailures, 1);
+    assert.deepEqual(await saved(healthy.id), [[true, 200]]);
+    assert.equal(await checkCount(down.id), 0, "only the no-answer failure was discarded");
+  });
+
+  it("online: no-answer failures are saved, and 2 in a row open an incident", async () => {
+    const down = await createWebsite(userId, { url: UNREACHABLE_URL });
+    const logs = await online(async () => [...(await cycleFor([down])), ...(await cycleFor([down]))]);
+    const state = await snapshot(down.id);
+    assert.equal(await checkCount(down.id), 2);
+    assert.equal(state.website.consecutiveFailures, 2);
+    assert.equal(state.incidents.length, 1);
+    assert.equal(state.incidents[0].status, "OPEN");
+    assert.deepEqual(state.alerts.map((a) => a.type), ["INCIDENT_OPENED"]);
+    assert.ok(!logs.some((line) => line.includes(DISCARDED_LOG)), "nothing discarded");
+  });
+
+  it("more websites than parallel checks: each is checked and saved exactly once", async () => {
+    const websites = await Promise.all(Array.from({ length: 7 }, () => createWebsite(userId, { url: site.url })));
+    const before = site.requestCount();
+    await cycleFor(websites);
+    assert.equal(site.requestCount() - before, 7);
+    for (const website of websites) assert.equal(await checkCount(website.id), 1);
+  });
+
+  it("a cycle that starts while another is still running is skipped", async () => {
+    const website = await createWebsite(userId, { url: site.url });
+    const originalActive = monitorService.getActiveWebsites;
+    const consoleLog = console.log;
+    const logs: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    try {
+      // The first cycle waits here until released, so it is still running
+      // when the second one starts.
+      (monitorService as any).getActiveWebsites = async () => {
+        await gate;
+        return [website];
+      };
+      console.log = (...args: unknown[]) => logs.push(args.map(String).join(" "));
+      const first = runMonitoringCycle();
+      await runMonitoringCycle();
+      release();
+      await first;
+    } finally {
+      console.log = consoleLog;
+      (monitorService as any).getActiveWebsites = originalActive;
+    }
+    assert.ok(logs.includes("Monitoring cycle skipped: previous cycle is still running."));
+    assert.equal(await checkCount(website.id), 1, "only the first cycle checked and saved");
+
+    await cycleFor([website]);
+    assert.equal(await checkCount(website.id), 2, "the guard is released once a cycle finishes");
+  });
+
+  it("manual check while offline: 503 with a clear message, nothing recorded", async () => {
+    const down = await createWebsite(userId, { url: UNREACHABLE_URL });
+    const res = await offline(() => api.request("POST", `/websites/${down.id}/check`, { token }));
+    assert.equal(res.status, 503);
+    assert.equal(res.json.error, OFFLINE_MESSAGE);
+    assert.equal(await checkCount(down.id), 0);
+    assert.equal((await snapshot(down.id)).website.consecutiveFailures, 0);
+  });
+
+  it("manual check while offline still records a real 500 answer (201)", async () => {
+    const erroring = await createWebsite(userId, { url: `${site.url}server-error` });
+    site.setPage("/server-error", { status: 500 });
+    let res;
+    try {
+      res = await offline(() => api.request("POST", `/websites/${erroring.id}/check`, { token }));
+    } finally {
+      site.setPage("/server-error", null);
+    }
+    assert.equal(res.status, 201);
+    assert.equal(res.json.check.success, false);
+    assert.equal(res.json.check.statusCode, 500);
+  });
+
+  it("manual check while online records a no-answer failure as before (201)", async () => {
+    const down = await createWebsite(userId, { url: UNREACHABLE_URL });
+    const res = await online(() => api.request("POST", `/websites/${down.id}/check`, { token }));
+    assert.equal(res.status, 201);
+    assert.equal(res.json.check.success, false);
+    assert.equal(res.json.check.statusCode, null);
+    assert.equal(await checkCount(down.id), 1);
   });
 
   describe("read routes", () => {

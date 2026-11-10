@@ -1,37 +1,102 @@
 import { monitorService } from "./service";
+import { hasInternetConnectivity } from "./connectivity";
+import { isNoAnswerFailure } from "./status";
+import type { CheckResult } from "./types";
 
-// Stage 15.8: fresh audit discovered that saveCheckResult's transaction can
-// genuinely throw under real concurrent-overlap load -- a forced-race test
-// proved the hand-written incidents_website_open_unique partial index
-// correctly rejects the losing concurrent transaction with a unique-
-// constraint violation (P2002), fully rolling back that attempt (no
-// partial/duplicate Incident, Alert, or MonitoringCheck survives). That
-// part is safe and self-healing by design, not a bug.
+// Stage U1: at most this many websites are checked at the same time. Keeps a
+// cycle short when many websites time out (each check can wait up to
+// REQUEST_TIMEOUT_MS), without opening a burst of connections at once.
+const MAX_PARALLEL_CHECKS = 5;
+
+// Stage U1: same-process overlap guard, mirroring seo/worker.ts. If a cycle
+// is still running when the next minute's tick fires, the new tick is
+// skipped -- two cycles saving results for the same website at once would
+// interleave consecutiveFailures updates out of checkedAt order. Like the
+// SEO guard, it does not cover several server processes (that would need a
+// distributed lock).
+let isCycleRunning = false;
+
+interface CycleChecks {
+  results: CheckResult[];
+  // Started the moment the first no-answer failure arrives, while the other
+  // websites are still being checked -- so "is SiteNova online?" is measured
+  // in the same seconds as the failures. null = nothing failed without an
+  // answer, so no extra request was made.
+  connectivity: Promise<boolean> | null;
+}
+
+async function checkAllWebsites(websites: { id: string; url: string }[]): Promise<CycleChecks> {
+  const results: CheckResult[] = [];
+  let connectivity: Promise<boolean> | null = null;
+  let nextIndex = 0;
+
+  // Each lane takes the next unchecked website until none are left, so at
+  // most MAX_PARALLEL_CHECKS requests are in flight at any moment.
+  async function lane(): Promise<void> {
+    while (nextIndex < websites.length) {
+      const website = websites[nextIndex++];
+      try {
+        const result = await monitorService.checkWebsite(website.id, website.url);
+        results.push(result);
+        if (connectivity === null && isNoAnswerFailure(result)) {
+          connectivity = hasInternetConnectivity();
+        }
+      } catch (error) {
+        console.error(
+          `Monitoring check failed for website ${website.id}:`,
+          error instanceof Error ? error.message : "Unknown error"
+        );
+      }
+    }
+  }
+
+  const laneCount = Math.min(MAX_PARALLEL_CHECKS, websites.length);
+  await Promise.all(Array.from({ length: laneCount }, () => lane()));
+
+  return { results, connectivity };
+}
+
+// Stage 15.8 (kept): one website's failure never stops the cycle for the
+// others -- a save can genuinely throw (the incidents_website_open_unique
+// index rejects a losing transaction, fully rolled back), and any
+// single-website error must stay isolated. Only the message is logged,
+// never a raw driver/Prisma error object.
 //
-// The bug: this loop previously had no per-website try/catch, so that
-// P2002 (or any other single-website failure, unrelated to concurrency)
-// would propagate out of the whole function and abort every SUBSEQUENT
-// website in the same cycle, not just the one that failed -- reproduced
-// directly before this fix. SEO's and Performance's own workers already
-// isolate failures per-website; this brings Uptime's worker up to the
-// same standard. This does NOT add an overlap guard (isCycleRunning) --
-// that remains a deliberately separate, larger architectural question,
-// not required to fix this narrower, concurrency-independent bug.
+// Stage U1: check every website FIRST, then decide, then save. If anything
+// got no answer and SiteNova itself turned out to be offline, those
+// no-answer results say nothing about the websites and are discarded --
+// never saved, never counted toward an incident. Real answers (2xx-5xx) are
+// always kept.
 export async function runMonitoringCycle(): Promise<void> {
-  const websites = await monitorService.getActiveWebsites();
+  if (isCycleRunning) {
+    console.log("Monitoring cycle skipped: previous cycle is still running.");
+    return;
+  }
 
-  for (const website of websites) {
-    try {
-      const result = await monitorService.checkWebsite(website.id, website.url);
-      await monitorService.saveCheckResult(result);
-    } catch (error) {
-      // Never log a raw driver/Prisma error object (could embed internal
-      // detail) -- only its message, matching every other worker's
-      // established logging discipline in this codebase.
-      console.error(
-        `Monitoring check failed for website ${website.id}:`,
-        error instanceof Error ? error.message : "Unknown error"
+  isCycleRunning = true;
+  try {
+    const websites = await monitorService.getActiveWebsites();
+    const { results, connectivity } = await checkAllWebsites(websites);
+
+    let toSave = results;
+    if (connectivity !== null && !(await connectivity)) {
+      toSave = results.filter((result) => !isNoAnswerFailure(result));
+      console.warn(
+        `Monitoring: ${results.length - toSave.length} check(s) discarded -- this server has no internet connection.`
       );
     }
+
+    for (const result of toSave) {
+      try {
+        await monitorService.saveCheckResult(result);
+      } catch (error) {
+        console.error(
+          `Monitoring check failed for website ${result.websiteId}:`,
+          error instanceof Error ? error.message : "Unknown error"
+        );
+      }
+    }
+  } finally {
+    isCycleRunning = false;
   }
 }

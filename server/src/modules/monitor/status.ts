@@ -13,6 +13,13 @@ export function isUpStatusCode(statusCode: number): boolean {
   return statusCode < 500;
 }
 
+// Stage U1: a failure with NO HTTP answer (DNS, timeout, connection refused,
+// TLS, network error). These are the only results our own internet outage
+// can cause -- a 5xx is a real answer from the website's server.
+export function isNoAnswerFailure(result: { success: boolean; statusCode: number | null }): boolean {
+  return !result.success && result.statusCode === null;
+}
+
 export interface LatestCheckForStatus {
   success: boolean;
   responseTimeMs: number;
