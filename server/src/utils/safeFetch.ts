@@ -63,6 +63,19 @@ export interface SafeFetchOptions {
    * checks, which only need the status code and response time.
    */
   discardBody?: boolean;
+  /**
+   * Stage L1: "HEAD" asks only for headers (lighter for the other website).
+   * Default "GET" -- every existing caller is unchanged. The method is kept
+   * on every redirect hop; each hop is still validated exactly like GET.
+   */
+  method?: "GET" | "HEAD";
+}
+
+// Stage L1: one redirect that was followed -- the address that answered
+// with a redirect, and its status code (301, 302, 303, 307 or 308).
+export interface RedirectHop {
+  url: string;
+  statusCode: number;
 }
 
 export interface SafeFetchResult {
@@ -72,6 +85,8 @@ export interface SafeFetchResult {
   headers: Record<string, string>;
   contentType: string | null;
   body: string;
+  /** Stage L1: every redirect followed, in order. Empty if none. */
+  redirectChain: RedirectHop[];
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -239,7 +254,8 @@ interface HopResult {
 function requestOneHop(
   url: URL,
   userAgent: string,
-  remainingMs: number
+  remainingMs: number,
+  method: "GET" | "HEAD"
 ): Promise<HopResult> {
   return new Promise((resolve, reject) => {
     const client = url.protocol === "https:" ? https : http;
@@ -251,7 +267,7 @@ function requestOneHop(
         hostname,
         port: url.port || (url.protocol === "https:" ? 443 : 80),
         path: `${url.pathname}${url.search}`,
-        method: "GET",
+        method,
         // `lookup` controls only which address the socket connects to; the
         // Host header, TLS SNI, and certificate hostname verification below
         // all still use `hostname` as given, so HTTPS security is unaffected.
@@ -389,6 +405,8 @@ export async function safeFetch(
   const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const userAgent = options.userAgent ?? DEFAULT_USER_AGENT;
+  const method = options.method ?? "GET";
+  const redirectChain: RedirectHop[] = [];
 
   const requestedUrl = rawUrl;
   let currentUrl = parseAndValidateUrl(rawUrl);
@@ -402,7 +420,7 @@ export async function safeFetch(
       throw new SafeFetchError("TIMEOUT", "The request timed out.");
     }
 
-    const hopResult = await requestOneHop(currentUrl, userAgent, remainingMs);
+    const hopResult = await requestOneHop(currentUrl, userAgent, remainingMs, method);
 
     if (REDIRECT_STATUS_CODES.has(hopResult.statusCode)) {
       hopResult.stream.destroy(); // never read a redirect's body
@@ -418,6 +436,7 @@ export async function safeFetch(
           headers: flattenHeaders(hopResult.headers),
           contentType: null,
           body: "",
+          redirectChain,
         };
       }
 
@@ -442,8 +461,10 @@ export async function safeFetch(
       // is still reported as INVALID_REDIRECT/BLOCKED_DESTINATION context —
       // the caller only needs to know "the redirect target was rejected",
       // and parseAndValidateUrl's own thrown codes already say why.
+      const redirectedFrom = { url: currentUrl.toString(), statusCode: hopResult.statusCode };
       currentUrl = parseAndValidateUrl(nextUrl.toString());
       rejectIfBlockedLiteralIp(bareHostname(currentUrl));
+      redirectChain.push(redirectedFrom);
       continue;
     }
 
@@ -458,6 +479,7 @@ export async function safeFetch(
         headers: flattenHeaders(hopResult.headers),
         contentType,
         body: "",
+        redirectChain,
       };
     }
 
@@ -475,6 +497,7 @@ export async function safeFetch(
       headers: flattenHeaders(hopResult.headers),
       contentType,
       body,
+      redirectChain,
     };
   }
 }

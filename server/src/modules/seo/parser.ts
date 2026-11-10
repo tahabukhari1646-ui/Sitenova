@@ -80,6 +80,19 @@ interface LinkCounts {
   externalLinkCount: number;
 }
 
+// Stage L1: one qualifying <a href> found on a page.
+export interface ExtractedLink {
+  // Absolute address, resolved against the page's final URL exactly as
+  // found (not de-duplicated or normalised -- see utils/linkUrl.ts).
+  url: string;
+  // The link's visible text (or its image's alt text), whitespace-collapsed,
+  // at most MAX_LINK_TEXT_LENGTH characters. null if it has none.
+  text: string | null;
+  isInternal: boolean;
+}
+
+const MAX_LINK_TEXT_LENGTH = 200;
+
 // Semantics (documented explicitly, per Stage 14.3 §14):
 // - "internal" = resolves to an http(s) URL whose hostname EXACTLY matches
 //   the final page's hostname (case-insensitive). www.example.com and
@@ -93,10 +106,11 @@ interface LinkCounts {
 // - Every qualifying <a> element is counted (no deduplication of repeated
 //   destinations) — this metric represents observed anchor elements, not
 //   unique destination URLs.
-function extractLinkCounts($: ReturnType<typeof load>, finalUrl: string): LinkCounts {
+// Stage L1: the rules above now live in collectLinks(), shared by the SEO
+// counts and the broken link checker, so the two can never disagree.
+function collectLinks($: ReturnType<typeof load>, finalUrl: string): ExtractedLink[] {
   const baseHostname = new URL(finalUrl).hostname.toLowerCase();
-  let internalLinkCount = 0;
-  let externalLinkCount = 0;
+  const links: ExtractedLink[] = [];
 
   $("a[href]").each((_, el) => {
     const href = $(el).attr("href");
@@ -117,14 +131,28 @@ function extractLinkCounts($: ReturnType<typeof load>, finalUrl: string): LinkCo
 
     if (resolved.protocol !== "http:" && resolved.protocol !== "https:") return;
 
-    if (resolved.hostname.toLowerCase() === baseHostname) {
-      internalLinkCount++;
-    } else {
-      externalLinkCount++;
-    }
+    const text =
+      nullIfEmpty($(el).text()) ?? nullIfEmpty($(el).find("img[alt]").first().attr("alt") ?? "");
+
+    links.push({
+      url: resolved.toString(),
+      text: text === null ? null : text.slice(0, MAX_LINK_TEXT_LENGTH),
+      isInternal: resolved.hostname.toLowerCase() === baseHostname,
+    });
   });
 
-  return { internalLinkCount, externalLinkCount };
+  return links;
+}
+
+function extractLinkCounts($: ReturnType<typeof load>, finalUrl: string): LinkCounts {
+  const links = collectLinks($, finalUrl);
+  const internalLinkCount = links.filter((link) => link.isInternal).length;
+  return { internalLinkCount, externalLinkCount: links.length - internalLinkCount };
+}
+
+// Stage L1: every qualifying link on a page, for the broken link checker.
+export function extractLinks(html: string, finalUrl: string): ExtractedLink[] {
+  return collectLinks(load(html), finalUrl);
 }
 
 interface ImageFacts {

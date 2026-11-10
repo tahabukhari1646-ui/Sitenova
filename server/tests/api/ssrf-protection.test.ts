@@ -3,6 +3,10 @@
 // a redirect or a domain that resolves to a private address.
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
+import http from "node:http";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
+import { safeFetch, SafeFetchError } from "../../src/utils/safeFetch";
 import { prisma } from "../../src/config/prisma";
 import { monitorService } from "../../src/modules/monitor/service";
 import { UNSAFE_WEBSITE_URL_MESSAGE } from "../../src/utils/websiteUrl";
@@ -167,6 +171,76 @@ describe("SSRF protection", () => {
       const result = await monitorService.checkWebsite("website-5", site.url);
       assert.equal(result.success, true);
       assert.equal(result.statusCode, 200);
+    });
+  });
+
+  // Stage L1: safeFetch's optional HEAD method and its redirect chain,
+  // against a tiny local server that records each request's method.
+  describe("safeFetch HEAD requests and redirect chain", () => {
+    let server: http.Server;
+    let base: string;
+    const requests: string[] = [];
+    const REDIRECTS: Record<string, { status: number; location: string }> = {
+      "/one": { status: 301, location: "/ok" },
+      "/two": { status: 302, location: "/one" },
+      "/loop": { status: 302, location: "/loop" },
+      "/meta": { status: 302, location: "http://169.254.169.254/latest/meta-data/" },
+    };
+    const isCode = (code: string) => (error: unknown) => error instanceof SafeFetchError && error.code === code;
+
+    before(async () => {
+      server = http.createServer((req, res) => {
+        const path = req.url ?? "/";
+        requests.push(`${req.method} ${path}`);
+        const redirect = REDIRECTS[path];
+        if (redirect) {
+          res.writeHead(redirect.status, { Location: redirect.location });
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("ok");
+      });
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    });
+    after(async () => {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+
+    it("GET stays the default, with an empty redirect chain", async () => {
+      requests.length = 0;
+      const result = await safeFetch(`${base}/ok`, { discardBody: true });
+      assert.equal(result.statusCode, 200);
+      assert.deepEqual(result.redirectChain, []);
+      assert.deepEqual(requests, ["GET /ok"]);
+    });
+
+    it("HEAD is sent as HEAD on every hop, and each redirect is recorded in order", async () => {
+      requests.length = 0;
+      const result = await safeFetch(`${base}/two`, { method: "HEAD" });
+      assert.equal(result.statusCode, 200);
+      assert.equal(result.finalUrl, `${base}/ok`);
+      assert.equal(result.body, "");
+      assert.deepEqual(result.redirectChain, [
+        { url: `${base}/two`, statusCode: 302 },
+        { url: `${base}/one`, statusCode: 301 },
+      ]);
+      assert.deepEqual(requests, ["HEAD /two", "HEAD /one", "HEAD /ok"]);
+    });
+
+    it("a HEAD redirect to the cloud metadata address is still refused before connecting", async () => {
+      requests.length = 0;
+      await assert.rejects(safeFetch(`${base}/meta`, { method: "HEAD" }), isCode("BLOCKED_DESTINATION"));
+      assert.deepEqual(requests, ["HEAD /meta"], "only the first, allowed hop was made");
+    });
+
+    it("too many redirects still fails: 4 are followed, the 5th is refused", async () => {
+      requests.length = 0;
+      await assert.rejects(safeFetch(`${base}/loop`), isCode("TOO_MANY_REDIRECTS"));
+      assert.equal(requests.length, 5);
     });
   });
 
