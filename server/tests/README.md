@@ -45,7 +45,7 @@ The test database can be deleted at any time; the next run recreates it.
 | Folder | What it covers |
 |---|---|
 | `unit/` | AI output validators, SEO AI input (no scraped text), fingerprints, mock provider, OpenAI schemas, cost-control settings, uptime status/incident/alert rules, email content and provider selection, request validation, SEO parser/issue/change/alert rules, performance ratings/alert rules, blocked addresses, password reset (access tokens with `sessionVersion`, reset tokens and links, reset email, request validation, error handler never logging request bodies), broken link checker building blocks (address matching, parallel-request limiter, link result classification, robots.txt and sitemap parsing, link extraction shared with the SEO counts) |
-| `api/` | Real HTTP requests: auth, Performance / SEO / Uptime AI routes, cost controls, automatic AI, ownership matrix, uptime monitoring cycle (internet down: no-answer failures discarded, real answers kept, manual check 503; parallel checks; overlapping cycles skipped), internet connectivity check, email delivery, notifications, settings, websites, SSRF protection (including HEAD requests and the recorded redirect chain), SEO scans, performance checks, password reset (same answer for every email, cooldown and hourly limit, one-time links, simultaneous requests, logout everywhere after a reset, malformed bodies never logged) |
+| `api/` | Real HTTP requests: auth, Performance / SEO / Uptime AI routes, cost controls, automatic AI, ownership matrix, uptime monitoring cycle (internet down: no-answer failures discarded, real answers kept, manual check 503; unstable internet: at least 3 websites and at least half of all websites without an answer in one cycle are discarded even when the internet check passes; parallel checks; overlapping cycles skipped), internet connectivity check, email delivery, notifications, settings, websites, SSRF protection (including HEAD requests and the recorded redirect chain), SEO scans, performance checks, password reset (same answer for every email, cooldown and hourly limit, one-time links, simultaneous requests, logout everywhere after a reset, malformed bodies never logged) |
 | `helpers/` | Fake-data factories, test server (`rawBody` sends deliberately broken JSON), local fake website (`fake-website.ts`), fake Google PageSpeed (`fake-pagespeed.ts`), mock-call counter, `withEnv`, `setTestDnsRecord`, captured mock emails (`captureMockEmails`, `resetTokenFrom`) |
 | `setup/` | Safety lock, environment preload, test database rebuild |
 
@@ -54,6 +54,10 @@ rule (Stage 20.2): 5xx answers count as DOWN, 2xx-4xx count as UP, no answer cou
 as DOWN.
 Stage U1: a no-answer failure only counts when SiteNova itself can reach the
 internet; otherwise it is discarded and nothing is recorded.
+Stage U1b: if at least 3 websites AND at least half of all checked websites get
+no answer in the same cycle, those no-answer failures are discarded even when
+the internet check passes (an unstable connection, not real outages). Real
+HTTP answers (including 4xx and 5xx) are always saved.
 
 SEO tests scan the fake website through a test-only name (`setTestDnsRecord`), because
 typed-in page URLs on `127.0.0.1` are refused. Performance tests never reach Google:

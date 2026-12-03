@@ -8,6 +8,21 @@ import type { CheckResult } from "./types";
 // REQUEST_TIMEOUT_MS), without opening a burst of connections at once.
 const MAX_PARALLEL_CHECKS = 5;
 
+// Stage U1b: "mass failure" rule for an UNSTABLE connection. When SiteNova's
+// internet flickers, the "is SiteNova online?" check can get lucky (one
+// reference address answers in a good second) while most websites got no
+// answer. Many unrelated websites never all go silent in the same minute, so
+// when at least MASS_FAILURE_MIN_WEBSITES got no answer AND they are at least
+// half of everything checked, the problem is our connection: those no-answer
+// results are discarded even if the online check passed. Below 3 websites
+// the rule can't tell "us" from "them", so only the online check decides.
+const MASS_FAILURE_MIN_WEBSITES = 3;
+
+function isMassNoAnswerFailure(results: CheckResult[]): boolean {
+  const noAnswer = results.filter(isNoAnswerFailure).length;
+  return noAnswer >= MASS_FAILURE_MIN_WEBSITES && noAnswer * 2 >= results.length;
+}
+
 // Stage U1: same-process overlap guard, mirroring seo/worker.ts. If a cycle
 // is still running when the next minute's tick fires, the new tick is
 // skipped -- two cycles saving results for the same website at once would
@@ -79,11 +94,16 @@ export async function runMonitoringCycle(): Promise<void> {
     const { results, connectivity } = await checkAllWebsites(websites);
 
     let toSave = results;
-    if (connectivity !== null && !(await connectivity)) {
-      toSave = results.filter((result) => !isNoAnswerFailure(result));
-      console.warn(
-        `Monitoring: ${results.length - toSave.length} check(s) discarded -- this server has no internet connection.`
-      );
+    if (connectivity !== null) {
+      const reason = isMassNoAnswerFailure(results)
+        ? "most websites got no answer at the same time, so this server's connection is unstable"
+        : !(await connectivity)
+          ? "this server has no internet connection"
+          : null;
+      if (reason !== null) {
+        toSave = results.filter((result) => !isNoAnswerFailure(result));
+        console.warn(`Monitoring: ${results.length - toSave.length} check(s) discarded -- ${reason}.`);
+      }
     }
 
     for (const result of toSave) {

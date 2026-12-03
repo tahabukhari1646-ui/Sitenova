@@ -285,6 +285,52 @@ describe("uptime monitoring", () => {
     assert.ok(!logs.some((line) => line.includes(DISCARDED_LOG)), "nothing discarded");
   });
 
+  // Stage U1b: the mass-failure rule. The internet check reports "online" in
+  // all three, so only the rule decides what is discarded.
+  const MASS_LOG =
+    "check(s) discarded -- most websites got no answer at the same time, so this server's connection is unstable.";
+
+  it("mass failure: 3 of 5 websites without an answer are discarded even while online; real answers (200, 500) are saved", async () => {
+    const downs = await Promise.all(Array.from({ length: 3 }, () => createWebsite(userId, { url: UNREACHABLE_URL })));
+    const healthy = await createWebsite(userId, { url: site.url });
+    const erroring = await createWebsite(userId, { url: `${site.url}server-error` });
+    site.setPage("/server-error", { status: 500 });
+    let logs: string[];
+    try {
+      logs = await online(() => cycleFor([...downs, healthy, erroring]));
+    } finally {
+      site.setPage("/server-error", null);
+    }
+    for (const down of downs) {
+      const state = await snapshot(down.id);
+      assert.equal(await checkCount(down.id), 0, "nothing saved");
+      assert.equal(state.website.consecutiveFailures, 0, "counter untouched");
+      assert.equal(state.incidents.length, 0);
+      assert.equal(state.alerts.length, 0);
+      assert.equal(state.notifications, 0);
+      assert.equal(state.emails, 0);
+    }
+    assert.equal(await checkCount(healthy.id), 1, "the 200 is saved");
+    const errorChecks = await prisma.monitoringCheck.findMany({ where: { websiteId: erroring.id } });
+    assert.deepEqual(errorChecks.map((c) => [c.success, c.statusCode]), [[false, 500]], "the 500 is saved");
+    assert.ok(logs.some((line) => line.includes(`3 ${MASS_LOG}`)), logs.join("\n"));
+  });
+
+  it("under half: 3 of 7 websites without an answer are still saved while online", async () => {
+    const downs = await Promise.all(Array.from({ length: 3 }, () => createWebsite(userId, { url: UNREACHABLE_URL })));
+    const healthy = await Promise.all(Array.from({ length: 4 }, () => createWebsite(userId, { url: site.url })));
+    const logs = await online(() => cycleFor([...downs, ...healthy]));
+    for (const down of downs) assert.equal(await checkCount(down.id), 1, "a real outage is recorded");
+    assert.ok(!logs.some((line) => line.includes("discarded")), logs.join("\n"));
+  });
+
+  it("fewer than 3: 2 of 2 websites without an answer are still saved while online", async () => {
+    const downs = await Promise.all(Array.from({ length: 2 }, () => createWebsite(userId, { url: UNREACHABLE_URL })));
+    const logs = await online(() => cycleFor(downs));
+    for (const down of downs) assert.equal(await checkCount(down.id), 1);
+    assert.ok(!logs.some((line) => line.includes("discarded")), logs.join("\n"));
+  });
+
   it("more websites than parallel checks: each is checked and saved exactly once", async () => {
     const websites = await Promise.all(Array.from({ length: 7 }, () => createWebsite(userId, { url: site.url })));
     const before = site.requestCount();
